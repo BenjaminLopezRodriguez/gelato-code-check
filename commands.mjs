@@ -101,7 +101,7 @@ export function stackOf(files) {
 // ---- the checks plain code can make. `sure` means the code alone proves it. The rest need a closer look.
 
 const GUARD = /auth(?!ors?\b)|getUser|session|currentUser|require(User|Admin)|verif|protect|jwt|isAdmin|secret|signature|constructEvent|token/i;
-const OWNER = /user_?id|owner|org_?id|tenant|team_?id|account_?id|admin|role|email/i;
+const OWNER = /user_?id|owner|org_?id|tenant|team_?id|account_?id|admin|staff|role|email/i;
 const KEPT = /(^|_)(orders?|invoices?|payments?|bookings?|appointments?|customers?|purchases?)$/i;
 
 /** Helpers in a file that check who's asking, directly or by calling another that does. */
