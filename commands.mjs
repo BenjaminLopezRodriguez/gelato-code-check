@@ -118,6 +118,8 @@ const KEPT = /(^|_)(orders?|invoices?|payments?|bookings?|appointments?|customer
 /** Helpers in a file that check who's asking, directly or by calling another that does. */
 const known = new Map(); // for the check under way: the same helpers are asked about for every route
 const once = (key, work) => { if (!known.has(key)) known.set(key, work()); return known.get(key); };
+/** Asks a function of theirs who it is, and turns people away with a 401 or 403 if the answer is empty. The names can be anything. */
+const turnsAway = (text) => [...text.matchAll(/\bconst\s+(\w+)\s*=\s*(?:await\s+)?\w+\(/g)].some(([, who]) => new RegExp(`\\bif\\s*\\(\\s*!\\s*${who}\\b[^{};]*\\)\\s*\\{?\\s*(?:return|throw)\\b(?:(?!\\b(?:if|return|throw)\\b)[^;])*?(?:\\bstatus:\\s*40[13]\\b|\\b(?:unauthorized|forbidden)\\(\\))`).test(text));
 const guards = (text) => once(`guards ${text}`, () => guardsIn(text));
 function guardsIn(text) {
   const starts = every(text, /(?:^|\n)(?:export\s+)?(?:async\s+)?(?:function|const)\s+(\w+)/g), out = new Set();
@@ -248,7 +250,7 @@ export function check(given) {
     if (p.kind === "route" || p.kind === "action") {
       const admin = /admin/i.test(`${p.file} ${p.name}`), hook = /webhook/i.test(`${p.file} ${p.name}`), changes = /\.(delete|deleteMany|update|updateMany)\(|\bdelete\s+from\b|\bupdate\s+\w+\s+set\b/i.test(p.text);
       if (hook) { if (!/constructEvent|verif|signature|svix|hmac|timingSafeEqual|secret/i.test(files[p.file])) add("open-webhooks", p.file, p.from, `${p.name} doesn't seem to check who sent the message.`); }
-      else if (!GUARD.test(p.text) && !/\b(?:owner|currentOwner)\(/.test(p.text) && !calls(p.text.slice(p.text.indexOf("(")), guards(files[p.file])) && !calls(p.text, borrowed(files, p.file))) { if (changes || admin) add("open-routes", p.file, p.from, `Strangers may be able to use ${p.name}. It doesn't seem to check who is asking.`); }
+      else if (!GUARD.test(p.text) && !turnsAway(p.text) && !/\b(?:owner|currentOwner)\(/.test(p.text) && !calls(p.text.slice(p.text.indexOf("(")), guards(files[p.file])) && !calls(p.text, borrowed(files, p.file))) { if (changes || admin) add("open-routes", p.file, p.from, `Strangers may be able to use ${p.name}. It doesn't seem to check who is asking.`); }
       else if (/params|searchParams|\.query\b|\.json\(\)|formData/.test(p.text) && /\.eq\(\s*["']id["']|where:\s*\{\s*id\b(?![^}]*,)|\bwhere\s+id\s*=|\beq\(\s*\w+\.id\s*,/i.test(p.text) && !OWNER.test(p.text) && !calls(p.text, borrowed(files, p.file, true))) add("swapped-ids", p.file, p.from, `${p.name} looks a record up by its ID, and doesn't seem to check whose it is.`);
       const sent = new Set(every(p.text, /\{([^{}]*)\}\s*=\s*(?:await\s+)?(?:req|request|ctx|c)\b[^;\n]*(?:json\(\)|body)/g).flatMap((m) => m[1].split(",").map((x) => x.split(":").at(-1).split("=")[0].trim())).filter((x) => /^\w+$/.test(x)));
       for (const m of every(p.text, /\b(?:unit_amount|amount|price|total|amount_cents)\s*:\s*([^,}\n]+)/g)) if ([...sent].some((s) => /price|amount|total|cost|cents/i.test(s) && new RegExp(`\\b${s}\\b`).test(m[1])) || /\b(?:body|req\.body|data)\.\w*(?:price|amount|total)/i.test(m[1])) { add("browser-prices", p.file, p.from + lineAt(p.text, m.index) - 1, `${p.name} charges or saves an amount that comes from the request.`); break; }
