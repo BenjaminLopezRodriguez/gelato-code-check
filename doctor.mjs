@@ -46,17 +46,18 @@ export function savedSecrets(cwd) {
   return [...now, ...old.filter((h) => !now.some((n) => h.where.startsWith(`git history, ${n.where.replace(/:\d+$/, "")} `) && n.what === h.what))];
 }
 
+/** `own` marks what's on this computer rather than in the app. */
 export function doctor({ cwd, home, env }) {
-  const out = [], add = (where, what, fix) => out.push({ where, what, fix });
+  const out = [], add = (where, what, fix) => out.push({ where, what, fix, own: !where.startsWith("git history") });
   const MOVE = "Move it to your host's settings, use a separate development database here, then replace it: an agent may have seen it.";
   for (const f of envFiles(cwd)) for (const w of found(read(f))) add(relative(cwd, f), w, MOVE);
-  for (const w of found(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n"))) add("your shell's variables", w, "Remove it from this shell, and from the file that sets it.");
+  for (const w of found(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n"))) add("your shell's variables", w, "Don't remove it yet: a deploy may use it. Find out what does, then run your agent from a shell that doesn't have it.");
   for (const h of history(cwd)) add(h.where, h.what, "Replace it. Deleting the file doesn't take it out of history.");
   const near = (p) => (p.startsWith(join(cwd, "/")) ? relative(cwd, p) : `~${p.slice(home.length)}`);
   for (const p of [join(cwd, ".mcp.json"), join(cwd, ".cursor/mcp.json"), join(cwd, ".vscode/mcp.json"), join(home, ".claude.json"), join(home, ".cursor/mcp.json"), join(home, ".codex/config.toml"), join(home, "Library/Application Support/Claude/claude_desktop_config.json")]) {
     const text = read(p);
     if (/mcp\.neon\.tech|mcp-server-neon|mcp\.supabase\.com|mcp-server-supabase|server-postgres|postgres-mcp/i.test(text)) add(near(p), "a connection that lets an agent use a database directly", "Remove it, or make it read only and signed in to a different account.");
-    for (const w of found(text)) add(near(p), w, "Remove it.");
+    for (const w of found(text)) add(near(p), w, "Find out what uses it, then move it somewhere your agent can't read.");
   }
   for (const [p, what] of [[".config/neonctl/credentials.json", "Neon"], [".config/neon/credentials.json", "Neon"], [".supabase/access-token", "Supabase"], ["Library/Application Support/com.vercel.cli/auth.json", "Vercel"], [".local/share/com.vercel.cli/auth.json", "Vercel"], [".railway/config.json", "Railway"], [".pgpass", "Postgres"]]) {
     if (existsSync(join(home, p))) add(`~/${p}`, `a saved ${what} login`, `Sign out of ${what} on this computer, or run your agent as a different user.`);

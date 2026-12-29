@@ -56,6 +56,8 @@ const bare = (name) => name.replaceAll('"', "").toLowerCase();
 const inPublic = (name) => (bare(name).includes(".") ? bare(name) : `public.${bare(name)}`);
 const plain = (name) => bare(name).replace(/^public\./, "");
 const sqlOf = (text) => text.replace(/--[^\n]*/g, (s) => " ".repeat(s.length)).replace(/\/\*[\s\S]*?\*\//g, (s) => s.replace(/[^\n]/g, " "));
+/** Code with its comments blanked out, so "add auth later" isn't taken for a check. Text in quotes stays. */
+const codeOf = (text) => text.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, (s) => (s[0] === "/" ? s.replace(/[^\n]/g, " ") : s));
 /** From an opening bracket to the one that closes it. */
 function body(text, from) {
   for (let i = from, depth = 0; i < text.length; i++) { if (text[i] === "(" || text[i] === "{") depth++; else if ((text[i] === ")" || text[i] === "}") && !--depth) return text.slice(from, i + 1); }
@@ -100,7 +102,7 @@ export function stackOf(files) {
 
 // ---- the checks plain code can make. `sure` means the code alone proves it. The rest need a closer look.
 
-const GUARD = /auth(?!ors?\b)|getUser|session|currentUser|require(User|Admin)|verif|protect|jwt|isAdmin|secret|signature|constructEvent|token/i;
+const GUARD = /auth(?!ors?\b)|getUser|session(?!s)|currentUser|require(User|Admin)|verif|protect|jwt|isAdmin|secret|signature|constructEvent|token/i;
 const OWNER = /user_?id|owner|org_?id|tenant|team_?id|account_?id|admin|staff|role|email/i;
 const KEPT = /(^|_)(orders?|invoices?|payments?|bookings?|appointments?|customers?|purchases?)$/i;
 
@@ -140,7 +142,26 @@ export function recognized(files) {
 /** Something to paste to the owner's own coding agent. */
 export const fixPrompt = (list) => `Fix these problems, one at a time. Read the code around each first, keep everything else working, and show me each change before you make it.\n${list.map((x, i) => `${i + 1}. ${x.where}: ${x.sure ? "" : "Check that this is real first: "}${x.why} ${x.fix}`).join("\n")}`;
 
-export function check(files) {
+// Commands that change a database and agree to losing data, and the scripts that run without anyone typing them.
+const FORCED = /drizzle-kit\s+push\b[^&|;]*--force\b|prisma\s+db\s+push\b[^&|;]*--(?:accept-data-loss|force-reset)\b|prisma\s+migrate\s+reset\b|supabase\s+db\s+reset\b/;
+const BY_ITSELF = /^(?:pre|post)?(?:build|deploy|start|install|prepare|release|vercel-build|heroku-postbuild)$/;
+/** The script that forces a change to the database, if one runs by itself, directly or through another script. */
+function forced(text) {
+  let all; try { all = JSON.parse(text); } catch { return; }
+  const scripts = Object.fromEntries(Object.entries(all?.scripts ?? {}).filter(([, s]) => typeof s === "string"));
+  if (typeof all?.buildCommand === "string") scripts.build = all.buildCommand; // vercel.json
+  const go = Object.keys(scripts).filter((n) => BY_ITSELF.test(n));
+  for (const n of go) { if (FORCED.test(scripts[n])) return n; for (const [, next] of scripts[n].matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/g)) if (Object.hasOwn(scripts, next) && !go.includes(next)) go.push(next); }
+}
+/** The table a piece of code empties, if it deletes with no filter. */
+function emptied(text, stack) {
+  const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"']|$)|\btruncate\s+(?:table\s+)?([\w."]+)\s*(?=[;`"',]|cascade|restart|$)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\})?\s*\)/.exec(text);
+  if (raw || prisma) return plain(raw?.[1] ?? raw?.[2] ?? prisma[1]);
+  if (stack.includes("drizzle")) for (const m of every(text, /\b(?:db|tx|trx|database)\s*\.delete\(\s*(?:\w+\.)?(\w+)\s*\)/g)) if (!/^[\s\S]*?\.where\(/.test(text.slice(m.index + m[0].length).split(/;|\n\s*\n|\.delete\(|\n\s*(?:const|let|return|await|if|for)\b/)[0])) return m[1];
+}
+
+export function check(given) {
+  const files = Object.fromEntries(Object.entries(given).map(([f, t]) => [f, /\.(sql|prisma|json)$/.test(f) ? t : codeOf(t)]));
   const all = pieces(files), stack = stackOf(files), out = [], add = (skill, file, line, note, sure = false, table = undefined) => out.push({ skill, file, line, note, sure, ...(table && { table }) });
   const sql = Object.keys(files).filter((f) => f.endsWith(".sql")).sort().map((f) => ({ f, text: sqlOf(files[f]) })), allSql = sql.map((x) => x.text).join("\n");
 
@@ -164,7 +185,9 @@ export function check(files) {
     if (names.has(m[0])) continue;
     names.add(m[0]); add("browser-keys", f, lineAt(text, m.index), `${m[0]} is built into the web page, where anyone can read it.`, true);
   }
+  for (const [f, text] of Object.entries(files)) if (f.endsWith(".json")) { const name = forced(text); if (name) add("data-wipes", f, lineAt(text, Math.max(0, text.search(FORCED))), `This runs by itself on ${/start/.test(name) ? "start" : "build or deploy"}, changes the database, and agrees to losing data.`, true); }
   for (const p of all) {
+    if (["route", "action", "trpc"].includes(p.kind)) { const table = emptied(p.text, stack); if (table) add("data-wipes", p.file, p.from, `${p.name} deletes every row in ${table}.`); }
     if (p.kind === "trpc") {
       // Any procedure of their own is taken as a check. The plain ones let everyone in.
       const open = /^\w+:\s*(?:\w+\.)?(?:public|base)?procedure\b/i.test(p.text), who = /\bctx\.(?:session|user|auth)|\buser_?id\b/i.test(p.text), called = calls(p.text, guards(files[p.file])) || calls(p.text, borrowed(files, p.file, true));
