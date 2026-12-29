@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { gather, resets, SECRETS } from "./commands.mjs";
+import { gather, placed, resets, SECRETS } from "./commands.mjs";
 
 const URLS = /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/([^:@/\s"'`]+):([^@\s"'`]+)@([^:/\s"'`?]+)/g;
 const KEYS = /\b(NEON_API_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|SUPABASE_ACCESS_TOKEN|SUPABASE_DB_PASSWORD|PGPASSWORD|VERCEL_TOKEN|RAILWAY_TOKEN|RAILWAY_API_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?[^\s"'$<]{6,}/g;
@@ -13,9 +13,9 @@ export function found(text) {
   for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|(?:db|postgres|mysql|mariadb|mongo|mongodb)$|host\.docker)/.test(host) && !/^(\$|<|\*|pass(?:word)?$|pwd$|secret$|your|x{3}|change)/i.test(pass)) out.add("a database login");
   if (/\bprisma\+postgres:\/\/(?!localhost)[^\s"'`]*api_key=\w{6,}/.test(text)) out.add("a database login");
   for (const [, name] of text.matchAll(KEYS)) out.add(name);
-  // A login kept in parts. One for this computer is fine.
-  const part = /\b((?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_PASS(?:WORD)?)\s*[=:]\s*["']?(?!\$|<|pass|pwd|secret|your|change|postgres|root|x{3})[^\s"'#]{6,}/i.exec(text), host = /\b(?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_HOST(?:NAME)?\s*[=:]\s*["']?([^\s"'#]+)/i.exec(text)?.[1];
-  if (part && host && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|host\.docker|your|(?:db|postgres|mysql|mariadb|mongo)$)/i.test(host)) out.add(part[1]);
+  // A login kept in parts. One for this computer is fine. Any address counts, since a commented one can come first.
+  const parts = [...text.matchAll(/\b((?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_PASS(?:WORD)?)[ \t]*[=:][ \t]*["']?(?!\$|<|pass|pwd|secret|your|change|postgres|root|x{3})[^\s"'#]{6,}/gi)], hosts = [...text.matchAll(/\b(?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_HOST(?:NAME)?[ \t]*[=:][ \t]*["']?([^\s"'#]+)/gi)];
+  if (hosts.some(([, host]) => !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|host\.docker|your|process\.|env\.|(?:db|postgres|mysql|mariadb|mongo)\b[^.]*$)/i.test(host))) for (const [, name] of parts) out.add(name.toUpperCase());
   return [...out];
 }
 const read = (p) => { try { return statSync(p).size < 5_000_000 ? readFileSync(p, "utf8") : ""; } catch { return ""; } };
@@ -28,16 +28,21 @@ function* envFiles(dir, depth = 0) {
     else if (f.isDirectory() && depth < 4 && !/^(node_modules|\.git|\.next.*|dist|build|\.venv|venv)$/.test(f.name)) yield* envFiles(join(dir, f.name), depth + 1);
   }
 }
-function history(cwd, look = found, near = "(postgres(ql)?|mysql|mariadb|mongodb([+]srv)?)://|(NEON|SUPABASE|VERCEL|RAILWAY)_[A-Z_]*(KEY|TOKEN)|AWS_SECRET_ACCESS_KEY|PGPASSWORD") {
+function history(cwd, look = found, near = "(postgres(ql)?|mysql|mariadb|mongodb([+]srv)?)://|(NEON|SUPABASE|VERCEL|RAILWAY)_[A-Z_]*(KEY|TOKEN)|AWS_SECRET_ACCESS_KEY|PGPASSWORD|(DB|DATABASE|POSTGRES|MYSQL|MONGO|db|database|postgres|mysql|mongo)_(PASS|pass)") {
   const out = new Map();
   try {
-    let commit = "", file = "";
+    let commit = "", file = "", top = false, added = [];
+    // A login can be spread over lines, so each file's new lines are read together.
+    const done = () => { if (added.length) for (const w of look(added.join("\n"))) out.set(`${file}${w}`, { where: `git history, ${file} (commit ${commit})`, what: w }); added = []; };
     const text = execFileSync("git", ["log", "--all", "-p", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit %h", "-G", near], { cwd, maxBuffer: 200_000_000, stdio: ["ignore", "pipe", "ignore"] }).toString();
     for (const line of text.split("\n")) {
-      if (line.startsWith("commit ")) commit = line.slice(7);
-      else if (line.startsWith("+++ ")) file = line.slice(6);
-      else if (line.startsWith("+")) for (const w of look(line)) out.set(`${file}${w}`, { where: `git history, ${file} (commit ${commit})`, what: w });
+      if (line.startsWith("commit ")) { done(); commit = line.slice(7); }
+      else if (line.startsWith("diff --git ")) { done(); top = true; }
+      else if (line.startsWith("@@")) top = false;
+      else if (top) { if (line.startsWith("+++ ")) file = line.slice(6); } // under the top, "++ " is a line of theirs
+      else if (line.startsWith("+")) added.push(line.slice(1));
     }
+    done();
   } catch { return []; } // not a git folder
   return [...out.values()];
 }
@@ -72,7 +77,7 @@ export function doctor({ cwd, home, env }) {
 const DIRECT = /database|NEON|Neon|SUPABASE|Supabase|PASS|RAILWAY|Railway|Postgres/, once = (list) => list.filter((x, i) => list.findIndex((y) => y.where === x.where && y.what === x.what) === i);
 /** For their coding agent: the same question, so the biggest danger isn't left out of what they paste. */
 export function wipePrompt(list) {
-  const at = [...new Set(list.filter((x) => DIRECT.test(x.what) && !/^~|shell/.test(x.where)).map((x) => x.where))];
+  const at = [...new Set(list.filter((x) => DIRECT.test(x.what) && !/^~|shell/.test(x.where)).map((x) => placed(x.where)))];
   return at.length ? `First, without showing me any values, tell me whether the database login in ${at.slice(0, 5).join(", ")} is for the live database my customers use. If it is, explain how to move it to my host's settings and set up another database for development. Don't change it yourself.` : "";
 }
 /** The first thing an owner wants to know, from what `doctor` and `savedSecrets` found. Resets are the commonest way people say an agent emptied their database, so those scripts are named. */
@@ -81,5 +86,5 @@ export function couldWipe(list, files) {
   const show = (some) => some.slice(0, 5).map((x) => `  ${x.where}: ${x.what}`).join("\n") + (some.length > 5 ? `\n  and ${some.length - 5} more, below` : "");
   if (!ways.length && maybe.length) return `${ask} Maybe. No database login turned up, but these open the place an app runs, and one may be kept there.\n${show(maybe)}`;
   if (!ways.length) return `${ask} No login for one turned up. This only looks in the usual places.`;
-  return `${ask} It looks possible.\n${show(ways)}${scripts.length ? `\n  "npm run ${scripts[0]}" can empty whichever database it's pointed at` : ""}\n  Gelato can't tell whether that's the database your customers use. Find out first: if it is, fix this before anything else.`;
+  return `${ask} It looks possible.\n${show(ways)}${scripts.length ? `\n  ${scripts[0]} can empty whichever database it's pointed at` : ""}\n  Gelato can't tell whether that's the database your customers use. Find out first: if it is, fix this before anything else.`;
 }

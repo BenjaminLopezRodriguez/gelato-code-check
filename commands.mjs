@@ -57,7 +57,13 @@ const inPublic = (name) => (bare(name).includes(".") ? bare(name) : `public.${ba
 const plain = (name) => bare(name).replace(/^public\./, "");
 const sqlOf = (text) => text.replace(/--[^\n]*/g, (s) => " ".repeat(s.length)).replace(/\/\*[\s\S]*?\*\//g, (s) => s.replace(/[^\n]/g, " "));
 /** Code with its comments blanked out, so "add auth later" isn't taken for a check. Text in quotes stays. `/*` inside a pattern like /\/*$/ isn't a comment. */
-const codeOf = (text) => text.replace(/"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?|`(?:\\[\s\S]|[^`\\])*`?|(?<![\\[])\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, (s) => (s[0] === "/" ? s.replace(/[^\n]/g, " ") : s));
+const PATTERN = /(?<=(?:[=(,:[!&|?{};]|\breturn|=>)[ \t]{0,8})\/(?![*/])(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+\//.source;
+const QUOTED = /"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?/.source, TICKED = /`(?:\\[\s\S]|[^`\\])*`?/.source, NOTED = /(?<![\\[])\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/.source;
+const WITH = new RegExp([PATTERN, QUOTED, TICKED, NOTED].join("|"), "g"), WITHOUT = new RegExp([PATTERN, QUOTED, NOTED].join("|"), "g");
+const spaces = (s) => s.replace(/[^\n]/g, " "), isNote = (s) => /^\/[/*]/.test(s), shut = (s) => s.length > 1 && s.endsWith(s[0]);
+/** A lone ' or " is an apostrophe in some text, so a comment after it on that line still goes. */
+const plainPart = (s) => (isNote(s) ? spaces(s) : /^["']/.test(s) && !shut(s) ? s.replace(/(?<!:)\/\/.*$|\/\*.*?\*\//g, spaces) : s);
+const codeOf = (text) => text.replace(WITH, (s) => (s[0] === "`" && !shut(s) ? s[0] + s.slice(1).replace(WITHOUT, plainPart) : plainPart(s)));
 const coded = (files) => Object.fromEntries(Object.entries(files).map(([f, t]) => [f, /\.(sql|prisma|json)$/.test(f) ? t : codeOf(t)]));
 /** From an opening bracket to the one that closes it. */
 function body(text, from) {
@@ -68,6 +74,8 @@ function body(text, from) {
 /** Every route, server action, table and access rule, with where it starts and ends. */
 export function pieces(files) {
   const out = [];
+  // A path is the app's own text, and ends up in what an agent reads. One with spaces could be a sentence.
+  const path = (s) => (/^[\w./:*[\](){}$?+@~-]{1,200}$/.test(s) ? s : "(an unusual path)");
   const add = (kind, name, file, text, start, end) => out.push({ kind, name, file, from: lineAt(text, start), to: lineAt(text, end), text: text.slice(start, end) });
   // Drizzle's table creators have a name of the app's choosing, often createTable.
   const makers = new Set(Object.values(files).flatMap((t) => every(t, /\bconst\s+(\w+)\s*=\s*(?:pg|mysql|sqlite)TableCreator\(/g).map((m) => m[1])));
@@ -83,11 +91,11 @@ export function pieces(files) {
     for (const m of every(text, /\b(?:export\s+)?const\s+\w+\s*=\s*(?:pg|mysql|sqlite)Table\(\s*["'`](\w+)["'`]/g)) { const at = text.indexOf("(", m.index); add("table", m[1], file, text, m.index, at + body(text, at).length); }
     if (makers.size) for (const m of every(text, /\bconst\s+\w+\s*=\s*(\w+)\(\s*["'`](\w+)["'`]/g)) if (makers.has(m[1])) { const at = text.indexOf("(", m.index); add("table", m[2], file, text, m.index, at + body(text, at).length); }
     const route = /(?:^|\/)app\/(.*?)\/?route\.[jt]sx?$/.exec(file), api = /(?:^|\/)pages\/(api\/.*)\.[jt]sx?$/.exec(file), actions = /^\s*["']use server["']/.test(text);
-    const starts = route ? every(text, /\bexport\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/g).map((m) => ["route", `${m[1]} /${route[1]}`, m.index])
-      : api ? [["route", `/${api[1]}`, 0]]
+    const starts = route ? every(text, /\bexport\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/g).map((m) => ["route", `${m[1]} ${path(`/${route[1]}`)}`, m.index])
+      : api ? [["route", path(`/${api[1]}`), 0]]
       : actions ? every(text, /\bexport\s+(?:async\s+)?(?:function|const)\s+(\w+)/g).map((m) => ["action", m[1], m.index])
-      : /trpc/i.test(text) && /\brouter\(|createTRPCRouter\(/i.test(text) ? every(text, /(?<=\n[ \t]+)(\w+):\s*(?:\w+\.)?\w*[pP]rocedure\b/g).map((m) => ["trpc", m[1], m.index])
-      : every(text, /\b(?:app|router|server)\.(get|post|put|patch|delete)\(\s*["'`]([^"'`]+)["'`]/g).map((m) => ["route", `${m[1].toUpperCase()} ${m[2]}`, m.index]);
+      : /trpc/i.test(text) && /\brouter\(|createTRPCRouter\(/i.test(text) ? every(text, /\n[ \t]+(\w+):\s*(?:\w+\.)?\w*[pP]rocedure\b/g).map((m) => ["trpc", m[1], m.index + m[0].indexOf(m[1])])
+      : every(text, /\b(?:app|router|server)\.(get|post|put|patch|delete)\(\s*["'`]([^"'`]+)["'`]/g).map((m) => ["route", `${m[1].toUpperCase()} ${path(m[2])}`, m.index]);
     starts.forEach(([kind, name, at], i) => add(kind, name, file, text, at, starts[i + 1]?.[2] ?? text.length));
   }
   return out;
@@ -108,7 +116,10 @@ const OWNER = /user_?id|owner|org_?id|tenant|team_?id|account_?id|admin|staff|ro
 const KEPT = /(^|_)(orders?|invoices?|payments?|bookings?|appointments?|customers?|purchases?)$/i;
 
 /** Helpers in a file that check who's asking, directly or by calling another that does. */
-function guards(text) {
+const known = new Map(); // for the check under way: the same helpers are asked about for every route
+const once = (key, work) => { if (!known.has(key)) known.set(key, work()); return known.get(key); };
+const guards = (text) => once(`guards ${text}`, () => guardsIn(text));
+function guardsIn(text) {
   const starts = every(text, /(?:^|\n)(?:export\s+)?(?:async\s+)?(?:function|const)\s+(\w+)/g), out = new Set();
   const parts = starts.map((m, i) => [m[1], text.slice(m.index + m[0].length, starts[i + 1]?.index ?? text.length)]);
   for (let size = -1; size !== out.size;) { size = out.size; for (const [name, part] of parts) if (/\b(?:owner|currentOwner)\(/.test(part) || GUARD.test(part) || calls(part, out)) out.add(name); }
@@ -119,7 +130,8 @@ const TURNS_AWAY = /\bthrow\b|\bredirect\(|\bnotFound\(|\b40[134]\b|return\s+(?:
 const ID = "(?:user\\??\\.id|user_?id|owner\\w*)\\b", NOTHING = "(?!\\s*(?:null|undefined|[\"'`]))";
 const WHOSE = new RegExp(`${ID}\\s*[!=]==?${NOTHING}|[!=]==?\\s*[\\w.?!]*${ID}|\\beq\\([^;]*?${ID}|\\bwhere:\\s*\\{[^{}]*${ID}`, "i");
 /** Helpers a file gets from the app's other files that check who's asking, and turn people away. `whose` asks for a check of whose record it is. */
-function borrowed(files, file, whose = false) {
+const borrowed = (files, file, whose = false) => once(`borrowed ${whose} ${file}`, () => borrowedIn(files, file, whose));
+function borrowedIn(files, file, whose) {
   const out = new Set();
   for (const m of every(files[file], /\bimport\s*\{([^}]*)\}\s*from\s*["']((?:\.{1,2}|[~@])\/[^"']+)["']/g)) {
     const up = m[2].startsWith(".") ? join(file, "..", m[2]).split(sep).join("/") : m[2].slice(2), at = up.replace(/\.[cm]?[jt]sx?$/, "");
@@ -140,21 +152,45 @@ export function recognized(files) {
   const all = pieces(coded(files)), tables = all.filter((p) => p.kind === "table"), inSql = tables.filter((p) => p.file.endsWith(".sql")).length;
   return { routes: all.filter((p) => ["route", "action", "trpc"].includes(p.kind)).length, tables: Math.max(inSql, tables.length - inSql) };
 }
+/** A place to put in what an agent reads. A file's name could be made to read like an instruction. */
+export const placed = (where) => (/^(?:git history, )?[\p{L}\p{N}_./()[\]@:+~-]{1,200}(?: \(commit \w+\))?$/u.test(where) ? where : "a file with an unusual name (the owner can see it in the results)");
 /** Something to paste to the owner's own coding agent. */
-export const fixPrompt = (list) => `Fix these problems, one at a time. Read the code around each first, keep everything else working, and show me each change before you make it.\n${list.map((x, i) => `${i + 1}. ${x.where}: ${x.sure ? "" : "Check that this is real first: "}${x.why} ${x.fix}`).join("\n")}`;
+export const fixPrompt = (list) => `Fix these problems, one at a time. Read the code around each first, keep everything else working, and show me each change before you make it.\n${list.map((x, i) => `${i + 1}. ${placed(x.where)}: ${x.sure ? "" : "Check that this is real first: "}${x.why} ${x.fix}`).join("\n")}`;
 
 // Commands that change a database and agree to losing data, and the scripts that run without anyone typing them.
 const FORCED = /drizzle-kit\s+push\b[^&|;]*--force\b|prisma\s+db\s+push\b[^&|;]*--(?:accept-data-loss|force-reset)\b|prisma\s+migrate\s+reset\b|supabase\s+db\s+reset\b/;
 const BY_ITSELF = /^(?:pre|post)?(?:build|deploy|start|install|prepare|release|vercel-build|heroku-postbuild)$/;
 const scriptsOf = (text) => { let all; try { all = JSON.parse(text); } catch { return {}; } const own = Object.entries(all?.scripts ?? {}).filter(([, s]) => typeof s === "string"); return Object.fromEntries(typeof all?.buildCommand === "string" ? [...own, ["build", all.buildCommand]] : own); };
-/** The script that forces a change to the database, if one runs by itself, directly or through another script. `everywhere` holds the scripts of all the app's packages. */
-function forced(text, everywhere) {
-  const scripts = scriptsOf(text), seen = new Set();
-  for (const first of Object.keys(scripts).filter((n) => BY_ITSELF.test(n))) {
-    const go = [scripts[first]];
-    for (const s of go) {
+const nameIn = (text) => { try { const n = JSON.parse(text)?.name; return typeof n === "string" ? n : undefined; } catch { return undefined; } };
+const ASIDE = /^(?:--filter|-F|--workspace|--prefix|-C|--cwd|--dir)$/, EVERYWHERE = /^(?:-r|--recursive|--workspaces|-ws)$/;
+/** The scripts one command starts, and in which package. Options that name a package or a folder say where. */
+function started(command) {
+  const [tool, ...words] = command.trim().split(/\s+/).slice(Math.max(0, command.trim().split(/\s+/).findIndex((w) => /^(?:npm|pnpm|yarn|bun|run-s|run-p|npm-run-all|turbo)$/.test(w))));
+  if (!/^(?:npm|pnpm|yarn|bun|run-s|run-p|npm-run-all|turbo)$/.test(tool ?? "")) return { names: [] };
+  const many = /^(?:run-|npm-run|turbo)/.test(tool), names = []; let where, all = tool === "turbo";
+  for (let i = 0; i < words.length && words[i] !== "--"; i++) {
+    const w = words[i], set = /^(--(?:filter|workspace|prefix|cwd|dir))=(.+)$/.exec(w);
+    if (set) where = set[2];
+    else if (ASIDE.test(w) || (w === "-w" && tool === "npm")) where = words[++i];
+    else if (w === "workspace" && !names.length) where = words[++i];
+    else if (EVERYWHERE.test(w)) all = true;
+    else if (!w.startsWith("-") && !(/^run(?:-script)?$/.test(w) && !names.length)) { if (many || !names.length) names.push(w); }
+  }
+  return { names, where: where?.replace(/^["']|["']$/g, "").replace(/^\.{3}\^?|\^?\.{3}$/g, "").replace(/^\.\//, ""), all };
+}
+/** The script that forces a change to the database, if one runs by itself, directly or through another script. `packages` holds the scripts of all the app's packages. */
+function forced(text, packages, file) {
+  const own = scriptsOf(text), beside = packages.find((p) => file === `${p.home && `${p.home}/`}vercel.json`)?.scripts;
+  for (const first of Object.keys(own).filter((n) => BY_ITSELF.test(n))) {
+    const seen = new Set(), go = [[own[first], beside ?? own]];
+    for (const [s, home] of go) {
       if (FORCED.test(s)) return first;
-      for (const [, rest] of s.matchAll(/\b(?:npm|pnpm|yarn|bun|run-s|run-p|npm-run-all|turbo)\s([^&|;]*)/g)) for (const n of rest.split(/\s+/)) { const next = Object.hasOwn(scripts, n) ? scripts[n] : Object.hasOwn(everywhere, n) ? everywhere[n] : undefined; if (next && !seen.has(next)) { seen.add(next); go.push(next); } }
+      // A quote only cuts at its edge, as in: concurrently "npm run a" "npm run b"
+      for (const command of s.split(/[;&|()]+|(?:^|\s)["']|["'](?=\s|$)/)) {
+        const { names, where, all } = started(command), at = where && packages.filter((p) => p.name === where || p.home === where || p.home.endsWith(`/${where}`));
+        const from = at?.length ? at.map((p) => p.scripts) : all || where ? packages.map((p) => p.scripts) : [home];
+        for (const n of names) for (const x of from) if (Object.hasOwn(x, n) && !seen.has(x[n])) { seen.add(x[n]); go.push([x[n], x]); }
+      }
     }
   }
 }
@@ -164,18 +200,19 @@ export function resets(files) {
   return Object.entries(files).filter(([f]) => /(^|\/)package\.json$/.test(f)).flatMap(([f, t]) => {
     let scripts; try { scripts = Object.entries(JSON.parse(t).scripts ?? {}); } catch { return []; }
     const home = f.slice(0, -"package.json".length), theirs = (s) => s.split(/[\s"'=]+/).map((x) => home + x.replace(/^\.\//, "")).some((x) => Object.hasOwn(files, x) && wipes(files[x], x));
-    return scripts.filter(([n, s]) => typeof s === "string" && /^[\w:.-]+$/.test(n) && (FORCED.test(s) || theirs(s))).map(([n]) => n);
+    return scripts.filter(([n, s]) => typeof s === "string" && /^[\w:.-]+$/.test(n) && (FORCED.test(s) || theirs(s))).map(([n]) => `"npm run ${n}"${home ? ` in ${placed(home.slice(0, -1))}` : ""}`);
   });
 }
 /** The table a piece of code empties, if it deletes with no filter. */
 function emptied(text, stack) {
-  const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"'](?!\s*\+)|$)|\b(?:truncate\s+table|(?:sql|raw|query|execute|unsafe)\W{1,4}truncate(?:\s+table)?)\s+([\w."]+)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\}\s*)?\)/.exec(text);
+  const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"'](?!\s*\+)|$)|(?:\btruncate\s+table|(?:sql|raw|query|execute|unsafe)["'`(\s]{1,60}truncate(?:\s+table)?)\s+([\w."]+)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\}\s*)?\)/.exec(text);
   if (raw || prisma) return plain(raw?.[1] ?? raw?.[2] ?? prisma[1]);
   if (stack.includes("drizzle")) for (const m of every(text, /\b(?:db|tx|trx|database)\s*\.delete\(\s*(?:\w+\.)?(\w+)\s*\)/g)) if (!/^[\s\S]*?\.where\(/.test(text.slice(m.index + m[0].length, m.index + 2000).split(/;|\n\s*\n(?!\s*\.)|\.delete\(|\n\s*(?:const|let|return|await|if|for)\b/)[0])) return m[1];
 }
 
 export function check(given) {
-  const files = coded(given), scripts = Object.assign({}, ...Object.entries(given).filter(([f]) => /(^|\/)package\.json$/.test(f)).map(([, x]) => scriptsOf(x)));
+  known.clear();
+  const files = coded(given), scripts = Object.entries(given).filter(([f]) => /(^|\/)package\.json$/.test(f)).map(([f, x]) => ({ home: f.slice(0, -"package.json".length).replace(/\/$/, ""), name: nameIn(x), scripts: scriptsOf(x) }));
   const all = pieces(files), stack = stackOf(files), out = [], add = (skill, file, line, note, sure = false, table = undefined) => out.push({ skill, file, line, note, sure, ...(table && { table }) });
   const sql = Object.keys(files).filter((f) => f.endsWith(".sql")).sort().map((f) => ({ f, text: sqlOf(files[f]) })), allSql = sql.map((x) => x.text).join("\n");
 
@@ -199,7 +236,7 @@ export function check(given) {
     if (names.has(m[0])) continue;
     names.add(m[0]); add("browser-keys", f, lineAt(text, m.index), `${m[0]} is built into the web page, where anyone can read it.`, true);
   }
-  for (const [f, text] of Object.entries(files)) if (f.endsWith(".json")) { const name = forced(text, scripts); if (name) add("data-wipes", f, lineAt(text, Math.max(0, text.search(FORCED))), `This runs by itself on ${/start/.test(name) ? "start" : "build or deploy"}, changes the database, and agrees to losing data.`, true); }
+  for (const [f, text] of Object.entries(files)) if (f.endsWith(".json")) { const name = forced(text, scripts, f); if (name) add("data-wipes", f, lineAt(text, Math.max(0, text.search(FORCED))), `This runs by itself on ${/start/.test(name) ? "start" : "build or deploy"}, changes the database, and agrees to losing data.`, true); }
   for (const p of all) {
     if (["route", "action", "trpc"].includes(p.kind)) { const table = emptied(p.text, stack); if (table) add("data-wipes", p.file, p.from, `${p.name} deletes every row in ${table}.`); }
     if (p.kind === "trpc") {
@@ -222,6 +259,7 @@ export function check(given) {
     }
   }
   for (const { f, text } of sql) for (const m of every(text, /\balter\s+table\s+(?:only\s+)?([\w."]+)\s+add\s+[^;]*?\breferences\s+([\w."]+)[^;]*?\bon\s+delete\s+cascade/gi)) if (KEPT.test(plain(m[1]))) add("spreading-deletes", f, lineAt(text, m.index), `Deleting from ${plain(m[2])} also deletes the linked ${plain(m[1])}.`, true, plain(m[1]));
+  known.clear(); // nobody's code stays in memory
   return out;
 }
 
