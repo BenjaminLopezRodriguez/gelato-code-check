@@ -3,6 +3,13 @@
 const SITE = "https://www.gelato.host", MOST = 200, BYTES = 60_000;
 const { INPUT_APP: app = "", GELATO_SITE: site = SITE, ACTIONS_ID_TOKEN_REQUEST_URL: ask, ACTIONS_ID_TOKEN_REQUEST_TOKEN: pass } = process.env;
 
+// Fixed words, so nothing a server sends ends up in this log.
+const WHY = {
+  401: "GitHub's proof of who sent it wasn't accepted. Run it again.",
+  403: "Gelato isn't watching this repository with that app ID. In Gelato, open Code check, choose Watch your code, and add the file it gives you.",
+  409: "It already has this one.", 413: "It was too big.", 429: "This repository has sent too many this hour.",
+};
+
 /** Resolves to what to say about it. Never throws. */
 export async function report({ event, payload, count, left, fresh, sure }) {
   if (!app.trim()) return "Nothing was sent anywhere.";
@@ -20,6 +27,6 @@ export async function report({ event, payload, count, left, fresh, sure }) {
     if (!got.ok || !value) throw new Error("no token");
     const r = await fetch(`${site}/api/code-check`, { method: "POST", redirect: "error", signal, headers: { authorization: `Bearer ${value}`, "content-type": "application/json" }, body: JSON.stringify({ app: app.trim(), failed: event === "pull_request" && sure > 0, count, left, more: fresh.length - problems.length, problems }) });
     if (r.ok) return "Sent to Gelato: the kind of each problem, its file and its line. No code.";
-    return `Gelato didn't take the report (${Number(r.status)}). The check's result stands.`;
+    return `Gelato didn't take the report (${Number(r.status)}). ${WHY[r.status] ? `${WHY[r.status]} ` : ""}The check's result stands.`;
   } catch { return "Gelato couldn't be reached. The check's result stands."; }
 }

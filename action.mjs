@@ -143,7 +143,7 @@ function tell({ fresh, count, left, missed, whole }, sent) {
 const payload = () => { try { return JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")); } catch { return {}; } };
 try {
   const r = run();
-  tell(r, await report({ ...r, event, payload: payload(), sure: r.fresh.filter((x) => x.sure).length }));
+  tell(r, await report({ ...r, left: r.left.length, event, payload: payload(), sure: r.fresh.filter((x) => x.sure).length }));
 } catch (e) {
   // It says so and fails. Passing without having looked would be worse.
   console.log(`::error title=Code check didn't run::${data(e instanceof Stop ? e.message : `Something went wrong (${e?.code ?? e?.name ?? "unknown"}), so nothing was checked.`)}`);
