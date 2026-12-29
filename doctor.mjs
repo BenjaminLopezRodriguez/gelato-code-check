@@ -1,0 +1,65 @@
+// Looks for ways an agent on this computer could reach the database without Gelato. Reports places, never values.
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+
+import { gather, SECRETS } from "./commands.mjs";
+
+const URLS = /postgres(?:ql)?:\/\/([^:@/\s"'`]+):([^@\s"'`]+)@([^:/\s"'`?]+)/g;
+const KEYS = /\b(NEON_API_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|SUPABASE_ACCESS_TOKEN|SUPABASE_DB_PASSWORD|PGPASSWORD|VERCEL_TOKEN|RAILWAY_TOKEN)\s*[=:]\s*["']?[^\s"'$<]{6,}/g;
+/** What's in some text, in words that never include the value. Gelato's own limited login, local databases and addresses still to be filled in are fine. */
+export function found(text) {
+  const out = new Set();
+  for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|db$|postgres$|host\.docker)/.test(host) && !/^(\$|<|\*|password$|your)/i.test(pass)) out.add("a database login");
+  for (const [, name] of text.matchAll(KEYS)) out.add(name);
+  return [...out];
+}
+const read = (p) => { try { return statSync(p).size < 5_000_000 ? readFileSync(p, "utf8") : ""; } catch { return ""; } };
+
+function* envFiles(dir, depth = 0) {
+  let all = [];
+  try { all = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const f of all) {
+    if (f.isFile() && /^\.(env|dev\.vars)/.test(f.name)) yield join(dir, f.name);
+    else if (f.isDirectory() && depth < 4 && !/^(node_modules|\.git|\.next.*|dist|build|\.venv|venv)$/.test(f.name)) yield* envFiles(join(dir, f.name), depth + 1);
+  }
+}
+function history(cwd, look = found, near = "postgres(ql)?://|(NEON|SUPABASE|VERCEL|RAILWAY)_[A-Z_]*(KEY|TOKEN)|PGPASSWORD") {
+  const out = new Map();
+  try {
+    let commit = "", file = "";
+    const text = execFileSync("git", ["log", "--all", "-p", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit %h", "-G", near], { cwd, maxBuffer: 200_000_000, stdio: ["ignore", "pipe", "ignore"] }).toString();
+    for (const line of text.split("\n")) {
+      if (line.startsWith("commit ")) commit = line.slice(7);
+      else if (line.startsWith("+++ ")) file = line.slice(6);
+      else if (line.startsWith("+")) for (const w of look(line)) out.set(`${file}${w}`, { where: `git history, ${file} (commit ${commit})`, what: w });
+    }
+  } catch { return []; } // not a git folder
+  return [...out.values()];
+}
+
+/** Keys typed into the code, now or in an old commit. Places and kinds, never values. */
+export function savedSecrets(cwd) {
+  const kinds = (text) => SECRETS.filter(([, shape]) => text.search(shape) >= 0).map(([what]) => what), now = [];
+  for (const [f, text] of Object.entries(gather(cwd).files)) text.split("\n").forEach((l, i) => { for (const what of kinds(l)) now.push({ where: `${f}:${i + 1}`, what }); });
+  const old = history(cwd, kinds, "sk_live_|rk_live_|whsec_|sk-[A-Za-z0-9]|sbp_|sb_secret_|npg_|napi_|gh[pousr]_|github_pat_|AKIA|PRIVATE KEY|postgres(ql)?://");
+  return [...now, ...old.filter((h) => !now.some((n) => h.where.startsWith(`git history, ${n.where.replace(/:\d+$/, "")} `) && n.what === h.what))];
+}
+
+export function doctor({ cwd, home, env }) {
+  const out = [], add = (where, what, fix) => out.push({ where, what, fix });
+  const MOVE = "Move it to your host's settings, use a separate development database here, then replace it: an agent may have seen it.";
+  for (const f of envFiles(cwd)) for (const w of found(read(f))) add(relative(cwd, f), w, MOVE);
+  for (const w of found(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n"))) add("your shell's variables", w, "Remove it from this shell, and from the file that sets it.");
+  for (const h of history(cwd)) add(h.where, h.what, "Replace it. Deleting the file doesn't take it out of history.");
+  const near = (p) => (p.startsWith(join(cwd, "/")) ? relative(cwd, p) : `~${p.slice(home.length)}`);
+  for (const p of [join(cwd, ".mcp.json"), join(cwd, ".cursor/mcp.json"), join(cwd, ".vscode/mcp.json"), join(home, ".claude.json"), join(home, ".cursor/mcp.json"), join(home, ".codex/config.toml"), join(home, "Library/Application Support/Claude/claude_desktop_config.json")]) {
+    const text = read(p);
+    if (/mcp\.neon\.tech|mcp-server-neon|mcp\.supabase\.com|mcp-server-supabase|server-postgres|postgres-mcp/i.test(text)) add(near(p), "a connection that lets an agent use a database directly", "Remove it, or make it read only and signed in to a different account.");
+    for (const w of found(text)) add(near(p), w, "Remove it.");
+  }
+  for (const [p, what] of [[".config/neonctl/credentials.json", "Neon"], [".config/neon/credentials.json", "Neon"], [".supabase/access-token", "Supabase"], ["Library/Application Support/com.vercel.cli/auth.json", "Vercel"], [".local/share/com.vercel.cli/auth.json", "Vercel"], [".railway/config.json", "Railway"], [".pgpass", "Postgres"]]) {
+    if (existsSync(join(home, p))) add(`~/${p}`, `a saved ${what} login`, `Sign out of ${what} on this computer, or run your agent as a different user.`);
+  }
+  return out;
+}

@@ -1,0 +1,9 @@
+name: Gelato Code check
+description: Finds ways your app's data could be lost, leaked or changed by the wrong person.
+inputs:
+  app:
+    description: Your app's ID in Gelato, to see results there. Leave it out and nothing is sent anywhere.
+    required: false
+runs:
+  using: node24
+  main: action.mjs
