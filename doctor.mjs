@@ -10,8 +10,12 @@ const KEYS = /\b(NEON_API_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|SUPA
 /** What's in some text, in words that never include the value. Gelato's own limited login, local databases and addresses still to be filled in are fine. */
 export function found(text) {
   const out = new Set();
-  for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|(?:db|postgres|mysql|mariadb|mongo|mongodb)$|host\.docker)/.test(host) && !/^(\$|<|\*|password$|your)/i.test(pass)) out.add("a database login");
+  for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|(?:db|postgres|mysql|mariadb|mongo|mongodb)$|host\.docker)/.test(host) && !/^(\$|<|\*|pass(?:word)?$|pwd$|secret$|your|x{3}|change)/i.test(pass)) out.add("a database login");
+  if (/\bprisma\+postgres:\/\/(?!localhost)[^\s"'`]*api_key=\w{6,}/.test(text)) out.add("a database login");
   for (const [, name] of text.matchAll(KEYS)) out.add(name);
+  // A login kept in parts. One for this computer is fine.
+  const part = /\b((?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_PASS(?:WORD)?)\s*[=:]\s*["']?(?!\$|<|pass|pwd|secret|your|change|postgres|root|x{3})[^\s"'#]{6,}/i.exec(text), host = /\b(?:DB|DATABASE|POSTGRES|MYSQL|MONGO)_HOST(?:NAME)?\s*[=:]\s*["']?([^\s"'#]+)/i.exec(text)?.[1];
+  if (part && host && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|host\.docker|your|(?:db|postgres|mysql|mariadb|mongo)$)/i.test(host)) out.add(part[1]);
   return [...out];
 }
 const read = (p) => { try { return statSync(p).size < 5_000_000 ? readFileSync(p, "utf8") : ""; } catch { return ""; } };
@@ -65,9 +69,17 @@ export function doctor({ cwd, home, env }) {
   return out;
 }
 
-/** The first thing an owner wants to know. Resets are the commonest way people say an agent emptied their database, so those scripts are named. */
+const DIRECT = /database|NEON|Neon|SUPABASE|Supabase|PASS|RAILWAY|Railway|Postgres/, once = (list) => list.filter((x, i) => list.findIndex((y) => y.where === x.where && y.what === x.what) === i);
+/** For their coding agent: the same question, so the biggest danger isn't left out of what they paste. */
+export function wipePrompt(list) {
+  const at = [...new Set(list.filter((x) => DIRECT.test(x.what) && !/^~|shell/.test(x.where)).map((x) => x.where))];
+  return at.length ? `First, without showing me any values, tell me whether the database login in ${at.slice(0, 5).join(", ")} is for the live database my customers use. If it is, explain how to move it to my host's settings and set up another database for development. Don't change it yourself.` : "";
+}
+/** The first thing an owner wants to know, from what `doctor` and `savedSecrets` found. Resets are the commonest way people say an agent emptied their database, so those scripts are named. */
 export function couldWipe(list, files) {
-  const ask = "Could an agent wipe a live database from this folder?", ways = list.filter((x) => x.own && /database|NEON|Neon|SUPABASE|Supabase|PGPASSWORD|RAILWAY|Railway|Postgres/.test(x.what)), scripts = [...new Set(resets(files))];
-  if (!ways.length) return `${ask} No way in turned up. This only looks in the usual places.`;
-  return `${ask} It looks possible.\n${ways.slice(0, 5).map((x) => `  ${x.where}: ${x.what}`).join("\n")}${ways.length > 5 ? `\n  and ${ways.length - 5} more, below` : ""}${scripts.length ? `\n  "npm run ${scripts[0]}" can empty whichever database it's pointed at` : ""}\n  Ask the owner if any of these reach the database their customers use. If so, this is the first thing to fix.`;
+  const ask = "Could an agent wipe a live database from this folder?", all = once(list), ways = all.filter((x) => DIRECT.test(x.what)), maybe = all.filter((x) => /VERCEL|Vercel|AWS/.test(x.what)), scripts = [...new Set(resets(files))];
+  const show = (some) => some.slice(0, 5).map((x) => `  ${x.where}: ${x.what}`).join("\n") + (some.length > 5 ? `\n  and ${some.length - 5} more, below` : "");
+  if (!ways.length && maybe.length) return `${ask} Maybe. No database login turned up, but these open the place an app runs, and one may be kept there.\n${show(maybe)}`;
+  if (!ways.length) return `${ask} No login for one turned up. This only looks in the usual places.`;
+  return `${ask} It looks possible.\n${show(ways)}${scripts.length ? `\n  "npm run ${scripts[0]}" can empty whichever database it's pointed at` : ""}\n  Gelato can't tell whether that's the database your customers use. Find out first: if it is, fix this before anything else.`;
 }

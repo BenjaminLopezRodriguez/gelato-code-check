@@ -56,8 +56,9 @@ const bare = (name) => name.replaceAll('"', "").toLowerCase();
 const inPublic = (name) => (bare(name).includes(".") ? bare(name) : `public.${bare(name)}`);
 const plain = (name) => bare(name).replace(/^public\./, "");
 const sqlOf = (text) => text.replace(/--[^\n]*/g, (s) => " ".repeat(s.length)).replace(/\/\*[\s\S]*?\*\//g, (s) => s.replace(/[^\n]/g, " "));
-/** Code with its comments blanked out, so "add auth later" isn't taken for a check. Text in quotes stays. */
-const codeOf = (text) => text.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, (s) => (s[0] === "/" ? s.replace(/[^\n]/g, " ") : s));
+/** Code with its comments blanked out, so "add auth later" isn't taken for a check. Text in quotes stays. `/*` inside a pattern like /\/*$/ isn't a comment. */
+const codeOf = (text) => text.replace(/"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\[\s\S]|[^'\\\n])*'?|`(?:\\[\s\S]|[^`\\])*`?|(?<![\\[])\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, (s) => (s[0] === "/" ? s.replace(/[^\n]/g, " ") : s));
+const coded = (files) => Object.fromEntries(Object.entries(files).map(([f, t]) => [f, /\.(sql|prisma|json)$/.test(f) ? t : codeOf(t)]));
 /** From an opening bracket to the one that closes it. */
 function body(text, from) {
   for (let i = from, depth = 0; i < text.length; i++) { if (text[i] === "(" || text[i] === "{") depth++; else if ((text[i] === ")" || text[i] === "}") && !--depth) return text.slice(from, i + 1); }
@@ -136,7 +137,7 @@ const calls = (text, names) => every(text, /\b(\w+)\(/g).some((m) => names.has(m
 
 /** How much was recognized. Drizzle and Prisma apps have each table twice: in the code, and in the SQL made from it. */
 export function recognized(files) {
-  const all = pieces(files), tables = all.filter((p) => p.kind === "table"), inSql = tables.filter((p) => p.file.endsWith(".sql")).length;
+  const all = pieces(coded(files)), tables = all.filter((p) => p.kind === "table"), inSql = tables.filter((p) => p.file.endsWith(".sql")).length;
   return { routes: all.filter((p) => ["route", "action", "trpc"].includes(p.kind)).length, tables: Math.max(inSql, tables.length - inSql) };
 }
 /** Something to paste to the owner's own coding agent. */
@@ -145,25 +146,36 @@ export const fixPrompt = (list) => `Fix these problems, one at a time. Read the 
 // Commands that change a database and agree to losing data, and the scripts that run without anyone typing them.
 const FORCED = /drizzle-kit\s+push\b[^&|;]*--force\b|prisma\s+db\s+push\b[^&|;]*--(?:accept-data-loss|force-reset)\b|prisma\s+migrate\s+reset\b|supabase\s+db\s+reset\b/;
 const BY_ITSELF = /^(?:pre|post)?(?:build|deploy|start|install|prepare|release|vercel-build|heroku-postbuild)$/;
-/** The script that forces a change to the database, if one runs by itself, directly or through another script. */
-function forced(text) {
-  let all; try { all = JSON.parse(text); } catch { return; }
-  const scripts = Object.fromEntries(Object.entries(all?.scripts ?? {}).filter(([, s]) => typeof s === "string"));
-  if (typeof all?.buildCommand === "string") scripts.build = all.buildCommand; // vercel.json
-  const go = Object.keys(scripts).filter((n) => BY_ITSELF.test(n));
-  for (const n of go) { if (FORCED.test(scripts[n])) return n; for (const [, next] of scripts[n].matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/g)) if (Object.hasOwn(scripts, next) && !go.includes(next)) go.push(next); }
+const scriptsOf = (text) => { let all; try { all = JSON.parse(text); } catch { return {}; } const own = Object.entries(all?.scripts ?? {}).filter(([, s]) => typeof s === "string"); return Object.fromEntries(typeof all?.buildCommand === "string" ? [...own, ["build", all.buildCommand]] : own); };
+/** The script that forces a change to the database, if one runs by itself, directly or through another script. `everywhere` holds the scripts of all the app's packages. */
+function forced(text, everywhere) {
+  const scripts = scriptsOf(text), seen = new Set();
+  for (const first of Object.keys(scripts).filter((n) => BY_ITSELF.test(n))) {
+    const go = [scripts[first]];
+    for (const s of go) {
+      if (FORCED.test(s)) return first;
+      for (const [, rest] of s.matchAll(/\b(?:npm|pnpm|yarn|bun|run-s|run-p|npm-run-all|turbo)\s([^&|;]*)/g)) for (const n of rest.split(/\s+/)) { const next = Object.hasOwn(scripts, n) ? scripts[n] : Object.hasOwn(everywhere, n) ? everywhere[n] : undefined; if (next && !seen.has(next)) { seen.add(next); go.push(next); } }
+    }
+  }
 }
-/** Scripts that empty or reset a database when someone, or an agent, runs them. */
-export const resets = (files) => Object.entries(files).filter(([f]) => /(^|\/)package\.json$/.test(f)).flatMap(([, t]) => { try { return Object.entries(JSON.parse(t).scripts ?? {}).filter(([n, s]) => FORCED.test(s) && /^[\w:.-]+$/.test(n)).map(([n]) => n); } catch { return []; } });
+/** Scripts that empty or reset a database when someone, or an agent, runs them: a tool's own command, or a file of theirs that does it. */
+export function resets(files) {
+  const wipes = (text, path) => /\bdrop\s+(?:table|schema|database)\b|\btruncate\s+table\b|["'`]\s*truncate\s+["\w]+\s*["'`;,]/i.test(path.endsWith(".sql") ? sqlOf(text) : codeOf(text)) || !!emptied(codeOf(text), ["drizzle"]);
+  return Object.entries(files).filter(([f]) => /(^|\/)package\.json$/.test(f)).flatMap(([f, t]) => {
+    let scripts; try { scripts = Object.entries(JSON.parse(t).scripts ?? {}); } catch { return []; }
+    const home = f.slice(0, -"package.json".length), theirs = (s) => s.split(/[\s"'=]+/).map((x) => home + x.replace(/^\.\//, "")).some((x) => Object.hasOwn(files, x) && wipes(files[x], x));
+    return scripts.filter(([n, s]) => typeof s === "string" && /^[\w:.-]+$/.test(n) && (FORCED.test(s) || theirs(s))).map(([n]) => n);
+  });
+}
 /** The table a piece of code empties, if it deletes with no filter. */
 function emptied(text, stack) {
-  const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"']|$)|\btruncate\s+(?:table\s+)?([\w."]+)\s*(?=[;`"',]|cascade|restart|$)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\})?\s*\)/.exec(text);
+  const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"'](?!\s*\+)|$)|\b(?:truncate\s+table|(?:sql|raw|query|execute|unsafe)\W{1,4}truncate(?:\s+table)?)\s+([\w."]+)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\}\s*)?\)/.exec(text);
   if (raw || prisma) return plain(raw?.[1] ?? raw?.[2] ?? prisma[1]);
-  if (stack.includes("drizzle")) for (const m of every(text, /\b(?:db|tx|trx|database)\s*\.delete\(\s*(?:\w+\.)?(\w+)\s*\)/g)) if (!/^[\s\S]*?\.where\(/.test(text.slice(m.index + m[0].length).split(/;|\n\s*\n|\.delete\(|\n\s*(?:const|let|return|await|if|for)\b/)[0])) return m[1];
+  if (stack.includes("drizzle")) for (const m of every(text, /\b(?:db|tx|trx|database)\s*\.delete\(\s*(?:\w+\.)?(\w+)\s*\)/g)) if (!/^[\s\S]*?\.where\(/.test(text.slice(m.index + m[0].length, m.index + 2000).split(/;|\n\s*\n(?!\s*\.)|\.delete\(|\n\s*(?:const|let|return|await|if|for)\b/)[0])) return m[1];
 }
 
 export function check(given) {
-  const files = Object.fromEntries(Object.entries(given).map(([f, t]) => [f, /\.(sql|prisma|json)$/.test(f) ? t : codeOf(t)]));
+  const files = coded(given), scripts = Object.assign({}, ...Object.entries(given).filter(([f]) => /(^|\/)package\.json$/.test(f)).map(([, x]) => scriptsOf(x)));
   const all = pieces(files), stack = stackOf(files), out = [], add = (skill, file, line, note, sure = false, table = undefined) => out.push({ skill, file, line, note, sure, ...(table && { table }) });
   const sql = Object.keys(files).filter((f) => f.endsWith(".sql")).sort().map((f) => ({ f, text: sqlOf(files[f]) })), allSql = sql.map((x) => x.text).join("\n");
 
@@ -187,19 +199,19 @@ export function check(given) {
     if (names.has(m[0])) continue;
     names.add(m[0]); add("browser-keys", f, lineAt(text, m.index), `${m[0]} is built into the web page, where anyone can read it.`, true);
   }
-  for (const [f, text] of Object.entries(files)) if (f.endsWith(".json")) { const name = forced(text); if (name) add("data-wipes", f, lineAt(text, Math.max(0, text.search(FORCED))), `This runs by itself on ${/start/.test(name) ? "start" : "build or deploy"}, changes the database, and agrees to losing data.`, true); }
+  for (const [f, text] of Object.entries(files)) if (f.endsWith(".json")) { const name = forced(text, scripts); if (name) add("data-wipes", f, lineAt(text, Math.max(0, text.search(FORCED))), `This runs by itself on ${/start/.test(name) ? "start" : "build or deploy"}, changes the database, and agrees to losing data.`, true); }
   for (const p of all) {
     if (["route", "action", "trpc"].includes(p.kind)) { const table = emptied(p.text, stack); if (table) add("data-wipes", p.file, p.from, `${p.name} deletes every row in ${table}.`); }
     if (p.kind === "trpc") {
       // Any procedure of their own is taken as a check. The plain ones let everyone in.
       const open = /^\w+:\s*(?:\w+\.)?(?:public|base)?procedure\b/i.test(p.text), who = /\bctx\.(?:session|user|auth)|\buser_?id\b/i.test(p.text), called = calls(p.text, guards(files[p.file])) || calls(p.text, borrowed(files, p.file, true));
-      if (open && !who && !called && /\.(delete|deleteMany|update|updateMany)\(/.test(p.text)) add("open-routes", p.file, p.from, `${p.name} doesn't seem to check who is asking.`);
+      if (open && !who && !called && /\.(delete|deleteMany|update|updateMany)\(/.test(p.text)) add("open-routes", p.file, p.from, `Strangers may be able to use ${p.name}. It doesn't seem to check who is asking.`);
       else if (/^\w+:\s*protected/i.test(p.text) && !who && !called && /\beq\(\s*\w+\.id\s*,\s*input\b|where:\s*\{\s*id\s*:\s*input\b/.test(p.text)) add("swapped-ids", p.file, p.from, `${p.name} looks a record up by its ID, and doesn't seem to check whose it is. Anyone signed in could use someone else's.`);
     }
     if (p.kind === "route" || p.kind === "action") {
       const admin = /admin/i.test(`${p.file} ${p.name}`), hook = /webhook/i.test(`${p.file} ${p.name}`), changes = /\.(delete|deleteMany|update|updateMany)\(|\bdelete\s+from\b|\bupdate\s+\w+\s+set\b/i.test(p.text);
       if (hook) { if (!/constructEvent|verif|signature|svix|hmac|timingSafeEqual|secret/i.test(files[p.file])) add("open-webhooks", p.file, p.from, `${p.name} doesn't seem to check who sent the message.`); }
-      else if (!GUARD.test(p.text) && !/\b(?:owner|currentOwner)\(/.test(p.text) && !calls(p.text.slice(p.text.indexOf("(")), guards(files[p.file])) && !calls(p.text, borrowed(files, p.file))) { if (changes || admin) add("open-routes", p.file, p.from, `${p.name} doesn't seem to check who is asking.`); }
+      else if (!GUARD.test(p.text) && !/\b(?:owner|currentOwner)\(/.test(p.text) && !calls(p.text.slice(p.text.indexOf("(")), guards(files[p.file])) && !calls(p.text, borrowed(files, p.file))) { if (changes || admin) add("open-routes", p.file, p.from, `Strangers may be able to use ${p.name}. It doesn't seem to check who is asking.`); }
       else if (/params|searchParams|\.query\b|\.json\(\)|formData/.test(p.text) && /\.eq\(\s*["']id["']|where:\s*\{\s*id\b(?![^}]*,)|\bwhere\s+id\s*=|\beq\(\s*\w+\.id\s*,/i.test(p.text) && !OWNER.test(p.text) && !calls(p.text, borrowed(files, p.file, true))) add("swapped-ids", p.file, p.from, `${p.name} looks a record up by its ID, and doesn't seem to check whose it is.`);
       const sent = new Set(every(p.text, /\{([^{}]*)\}\s*=\s*(?:await\s+)?(?:req|request|ctx|c)\b[^;\n]*(?:json\(\)|body)/g).flatMap((m) => m[1].split(",").map((x) => x.split(":").at(-1).split("=")[0].trim())).filter((x) => /^\w+$/.test(x)));
       for (const m of every(p.text, /\b(?:unit_amount|amount|price|total|amount_cents)\s*:\s*([^,}\n]+)/g)) if ([...sent].some((s) => /price|amount|total|cost|cents/i.test(s) && new RegExp(`\\b${s}\\b`).test(m[1])) || /\b(?:body|req\.body|data)\.\w*(?:price|amount|total)/i.test(m[1])) { add("browser-prices", p.file, p.from + lineAt(p.text, m.index) - 1, `${p.name} charges or saves an amount that comes from the request.`); break; }
