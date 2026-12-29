@@ -3,14 +3,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { gather, SECRETS } from "./commands.mjs";
+import { gather, resets, SECRETS } from "./commands.mjs";
 
-const URLS = /postgres(?:ql)?:\/\/([^:@/\s"'`]+):([^@\s"'`]+)@([^:/\s"'`?]+)/g;
-const KEYS = /\b(NEON_API_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|SUPABASE_ACCESS_TOKEN|SUPABASE_DB_PASSWORD|PGPASSWORD|VERCEL_TOKEN|RAILWAY_TOKEN)\s*[=:]\s*["']?[^\s"'$<]{6,}/g;
+const URLS = /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/([^:@/\s"'`]+):([^@\s"'`]+)@([^:/\s"'`?]+)/g;
+const KEYS = /\b(NEON_API_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|SUPABASE_ACCESS_TOKEN|SUPABASE_DB_PASSWORD|PGPASSWORD|VERCEL_TOKEN|RAILWAY_TOKEN|RAILWAY_API_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?[^\s"'$<]{6,}/g;
 /** What's in some text, in words that never include the value. Gelato's own limited login, local databases and addresses still to be filled in are fine. */
 export function found(text) {
   const out = new Set();
-  for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|db$|postgres$|host\.docker)/.test(host) && !/^(\$|<|\*|password$|your)/i.test(pass)) out.add("a database login");
+  for (const [, user, pass, host] of text.matchAll(URLS)) if (!user.startsWith("gelato_") && !/^(\$|<|localhost|127\.|0\.0\.0\.0|\[?::1|(?:db|postgres|mysql|mariadb|mongo|mongodb)$|host\.docker)/.test(host) && !/^(\$|<|\*|password$|your)/i.test(pass)) out.add("a database login");
   for (const [, name] of text.matchAll(KEYS)) out.add(name);
   return [...out];
 }
@@ -24,7 +24,7 @@ function* envFiles(dir, depth = 0) {
     else if (f.isDirectory() && depth < 4 && !/^(node_modules|\.git|\.next.*|dist|build|\.venv|venv)$/.test(f.name)) yield* envFiles(join(dir, f.name), depth + 1);
   }
 }
-function history(cwd, look = found, near = "postgres(ql)?://|(NEON|SUPABASE|VERCEL|RAILWAY)_[A-Z_]*(KEY|TOKEN)|PGPASSWORD") {
+function history(cwd, look = found, near = "(postgres(ql)?|mysql|mariadb|mongodb([+]srv)?)://|(NEON|SUPABASE|VERCEL|RAILWAY)_[A-Z_]*(KEY|TOKEN)|AWS_SECRET_ACCESS_KEY|PGPASSWORD") {
   const out = new Map();
   try {
     let commit = "", file = "";
@@ -42,7 +42,7 @@ function history(cwd, look = found, near = "postgres(ql)?://|(NEON|SUPABASE|VERC
 export function savedSecrets(cwd) {
   const kinds = (text) => SECRETS.filter(([, shape]) => text.search(shape) >= 0).map(([what]) => what), now = [];
   for (const [f, text] of Object.entries(gather(cwd).files)) text.split("\n").forEach((l, i) => { for (const what of kinds(l)) now.push({ where: `${f}:${i + 1}`, what }); });
-  const old = history(cwd, kinds, "sk_live_|rk_live_|whsec_|sk-[A-Za-z0-9]|sbp_|sb_secret_|npg_|napi_|gh[pousr]_|github_pat_|AKIA|PRIVATE KEY|postgres(ql)?://");
+  const old = history(cwd, kinds, "sk_live_|rk_live_|whsec_|sk-[A-Za-z0-9]|sbp_|sb_secret_|npg_|napi_|gh[pousr]_|github_pat_|AKIA|PRIVATE KEY|(postgres(ql)?|mysql|mariadb|mongodb([+]srv)?)://");
   return [...now, ...old.filter((h) => !now.some((n) => h.where.startsWith(`git history, ${n.where.replace(/:\d+$/, "")} `) && n.what === h.what))];
 }
 
@@ -63,4 +63,11 @@ export function doctor({ cwd, home, env }) {
     if (existsSync(join(home, p))) add(`~/${p}`, `a saved ${what} login`, `Sign out of ${what} on this computer, or run your agent as a different user.`);
   }
   return out;
+}
+
+/** The first thing an owner wants to know. Resets are the commonest way people say an agent emptied their database, so those scripts are named. */
+export function couldWipe(list, files) {
+  const ask = "Could an agent wipe a live database from this folder?", ways = list.filter((x) => x.own && /database|NEON|Neon|SUPABASE|Supabase|PGPASSWORD|RAILWAY|Railway|Postgres/.test(x.what)), scripts = [...new Set(resets(files))];
+  if (!ways.length) return `${ask} No way in turned up. This only looks in the usual places.`;
+  return `${ask} It looks possible.\n${ways.slice(0, 5).map((x) => `  ${x.where}: ${x.what}`).join("\n")}${ways.length > 5 ? `\n  and ${ways.length - 5} more, below` : ""}${scripts.length ? `\n  "npm run ${scripts[0]}" can empty whichever database it's pointed at` : ""}\n  Ask the owner if any of these reach the database their customers use. If so, this is the first thing to fix.`;
 }

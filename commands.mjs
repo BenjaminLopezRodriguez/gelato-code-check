@@ -35,7 +35,7 @@ export function gather(dir) {
 export const SECRETS = [
   ["a Stripe key", /\b(?:[sr]k_live|whsec)_[A-Za-z0-9]{8,}/g], ["an AI provider key", /\bsk-[A-Za-z0-9_-]{20,}/g], ["a Supabase secret key", /\bsb(?:p|_secret)_[A-Za-z0-9_-]{16,}/g],
   ["a Neon password or key", /\b(?:npg_[A-Za-z0-9]{8,}|napi_[a-z0-9]{20,})/g], ["a GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,})/g], ["an AWS key", /\bAKIA[0-9A-Z]{16}\b/g],
-  ["a private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g], ["a database login", /\bpostgres(?:ql)?:\/\/(?!gelato_)[^:\s/"'`]+:(?!password@|\$|<|\*)[^@\s"'`]{6,}@(?!localhost|127\.)[^\s"'`]+/g],
+  ["a private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g], ["a database login", /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?):\/\/(?!gelato_)[^:\s/"'`]+:(?!password@|\$|<|\*)[^@\s"'`]{6,}@(?!localhost|127\.)[^\s"'`]+/g],
 ];
 const blank = (s) => `[removed]${"\n".repeat(s.split("\n").length - 1)}`; // line numbers stay right
 /** Takes out keys, anything that looks like a password, and rows typed into SQL files. */
@@ -153,6 +153,8 @@ function forced(text) {
   const go = Object.keys(scripts).filter((n) => BY_ITSELF.test(n));
   for (const n of go) { if (FORCED.test(scripts[n])) return n; for (const [, next] of scripts[n].matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)/g)) if (Object.hasOwn(scripts, next) && !go.includes(next)) go.push(next); }
 }
+/** Scripts that empty or reset a database when someone, or an agent, runs them. */
+export const resets = (files) => Object.entries(files).filter(([f]) => /(^|\/)package\.json$/.test(f)).flatMap(([, t]) => { try { return Object.entries(JSON.parse(t).scripts ?? {}).filter(([n, s]) => FORCED.test(s) && /^[\w:.-]+$/.test(n)).map(([n]) => n); } catch { return []; } });
 /** The table a piece of code empties, if it deletes with no filter. */
 function emptied(text, stack) {
   const raw = /\bdelete\s+from\s+([\w."]+)\s*(?=[;`"']|$)|\btruncate\s+(?:table\s+)?([\w."]+)\s*(?=[;`"',]|cascade|restart|$)/i.exec(text), prisma = /\.(\w+)\.deleteMany\(\s*(?:\{\s*\})?\s*\)/.exec(text);
